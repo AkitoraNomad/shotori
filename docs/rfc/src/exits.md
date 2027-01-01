@@ -103,7 +103,9 @@ and prunes old copies in the private directory supplied by the backend.
 A Wayland clipboard is an offer served on demand. If a short-lived editor
 wrote PNG bytes into memory and quit, a paste five seconds later would have
 no source. The Linux implementation in `crates/wayland/src/clipboard.rs`
-re-executes the binary as a daemon. The entry point calls
+prefers the standardized `ext-data-control-v1` protocol (supported by KDE
+Plasma 6 and modern Wayland compositors) and falls back to
+`zwlr-data-control-v1`. It re-executes the binary as a daemon. The entry point calls
 `clipboard::run_helper` before CLI parsing. Backends without a resident
 helper return `None`. It serves
 image/png until replaced. The optional file URI offer gives clients that

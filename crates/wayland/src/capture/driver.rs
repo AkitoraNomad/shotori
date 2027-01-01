@@ -1,8 +1,7 @@
 //! Match native connector names across capture and GTK connections.
 //! Legacy wl_output geometry can report (0, 0) for every monitor (#63).
-use super::{BackendError, Capture, DesktopBackend, OutputInfo, wayland};
+use super::{Capture, DesktopBackend, OutputIdentity, OutputInfo, kwin, portal, wayland};
 use crate::wayland_wait;
-use platform::capture::OutputIdentity;
 
 pub struct Wayland;
 
@@ -18,9 +17,153 @@ impl DesktopBackend for Wayland {
 
 /// Convert each successful output independently after closing the connection.
 fn capture_all_outputs() -> anyhow::Result<Vec<Capture>> {
+    let (conn, mut queue, mut app) = discover()?;
+
+    // ① Prefer standardized `ext-image-copy-capture-v1` (SHM) when advertised.
+    if let (Some(source_mgr), Some(capture_mgr)) =
+        (app.ext_source_mgr.take(), app.ext_capture_mgr.take())
+    {
+        let qh = queue.handle();
+        for (i, output) in app.outputs.iter_mut().enumerate() {
+            let source = source_mgr.create_source(&output.output, &qh, ());
+            let session = capture_mgr.create_session(
+                &source,
+                wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::Options::empty(),
+                &qh,
+                i,
+            );
+            output.frame = Some(wayland::FrameState::for_ext(source, session));
+        }
+        wait_and_expire(&conn, &mut queue, &mut app, "ext-image-copy-capture")?;
+        for output in &mut app.outputs {
+            if let Some(frame) = &mut output.frame {
+                frame.destroy_ext_proxies();
+            }
+        }
+        drop(conn.flush());
+        if app
+            .outputs
+            .iter()
+            .any(|o| o.frame.as_ref().is_some_and(wayland::FrameState::is_ready))
+            || app.manager.is_none()
+        {
+            drop(queue);
+            drop(conn);
+            return convert_wayland_outputs(app.outputs);
+        }
+        // Compositor advertised ext-image-copy-capture without usable SHM
+        // formats (e.g. DMA-BUF only); retry via zwlr-screencopy on the same
+        // connection.
+        for output in &mut app.outputs {
+            output.frame = None;
+        }
+    }
+
+    // ② Classic wlroots / niri / sway / Hyprland `zwlr-screencopy-manager-v1`.
+    if let Some(manager) = app.manager.take() {
+        let qh = queue.handle();
+        for (i, output) in app.outputs.iter_mut().enumerate() {
+            manager.capture_output(0, &output.output, &qh, i);
+            output.frame = Some(wayland::FrameState::default());
+        }
+        wait_and_expire(&conn, &mut queue, &mut app, "screencopy")?;
+        drop(queue);
+        drop(conn);
+        return convert_wayland_outputs(app.outputs);
+    }
+
+    // No Wayland screencopy protocol was advertised (e.g. KDE Plasma / KWin or
+    // GNOME). Close the Wayland probe connection and capture via D-Bus using
+    // the already-discovered output layout.
+    drop(queue);
+    drop(conn);
+
+    // ③ KDE KWin native `org.kde.KWin.ScreenShot2` (raw per-output pipe).
+    let kwin_specs: Vec<kwin::OutputSpec> = app
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(idx, o)| {
+            let (name, identity) = output_name(o.name.clone(), idx);
+            kwin::OutputSpec {
+                name,
+                identity,
+                logical_pos: o.logical_pos,
+                logical_size: o.logical_size,
+                scale: o.scale,
+                transform: o.transform,
+            }
+        })
+        .collect();
+    match kwin::capture_outputs(&kwin_specs) {
+        Ok(caps) => return Ok(caps),
+        Err(kwin::KwinError::Unavailable) => {}
+        Err(kwin::KwinError::NotAuthorized) => {
+            eprintln!(
+                "[shotori] KWin ScreenShot2 unauthorized; falling back to XDG Screenshot portal \
+                 (install shotori.desktop for direct capture)"
+            );
+        }
+        Err(kwin::KwinError::Failed(err)) => {
+            eprintln!(
+                "[shotori] KWin ScreenShot2 failed ({err:#}); falling back to XDG Screenshot portal"
+            );
+        }
+    }
+
+    // ④ XDG Desktop Portal `org.freedesktop.portal.Screenshot` fallback.
+    let portal_specs: Vec<portal::PortalOutput> = app
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(idx, o)| {
+            let (name, identity) = output_name(o.name.clone(), idx);
+            let fallback_logical_size = fallback_logical_size(o);
+            portal::PortalOutput {
+                name,
+                identity,
+                logical_pos: o.logical_pos,
+                logical_size: o.logical_size,
+                fallback_logical_size,
+                scale: o.scale,
+                transform: o.transform,
+            }
+        })
+        .collect();
+    portal::capture_outputs(&portal_specs)
+}
+
+fn wait_and_expire(
+    conn: &wayland_client::Connection,
+    queue: &mut wayland_client::EventQueue<wayland::App>,
+    app: &mut wayland::App,
+    label: &str,
+) -> anyhow::Result<()> {
+    // Buffer announcements are part of the same deadline. An extra
+    // blocking roundtrip here would bypass the frame timeout entirely.
+    if !wayland_wait::dispatch_until(
+        conn,
+        queue,
+        app,
+        std::time::Duration::from_secs(10),
+        wayland::App::all_frames_done,
+    )? {
+        for output in &mut app.outputs {
+            if let Some(frame) = &mut output.frame
+                && frame.expire()
+            {
+                eprintln!("[shotori] {label} timed out on {}", output.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn convert_wayland_outputs(outputs: Vec<wayland::OutputState>) -> anyhow::Result<Vec<Capture>> {
     let mut caps = Vec::new();
-    for (idx, o) in capture_frames()?.into_iter().enumerate() {
+    for (idx, o) in outputs.into_iter().enumerate() {
         let Some(frame) = o.frame else { continue };
+        let transform = frame.pixel_transform(o.transform);
         let (w, h, rgba) = match frame.into_rgba() {
             Ok(pixels) => pixels,
             Err(err) => {
@@ -28,8 +171,8 @@ fn capture_all_outputs() -> anyhow::Result<Vec<Capture>> {
                 continue;
             }
         };
-        let rgba = pixels::rotate_rgba(rgba, w, h, o.transform);
-        let (rw, rh) = pixels::rotated_size(w, h, o.transform);
+        let rgba = pixels::rotate_rgba(rgba, w, h, transform);
+        let (rw, rh) = pixels::rotated_size(w, h, transform);
         let (output_name, identity) = output_name(o.name, idx);
         caps.push(Capture {
             output_name,
@@ -44,6 +187,18 @@ fn capture_all_outputs() -> anyhow::Result<Vec<Capture>> {
         });
     }
     Ok(caps)
+}
+
+fn fallback_logical_size(o: &wayland::OutputState) -> (i32, i32) {
+    let physical_size = o
+        .mode_size
+        .map(|(w, h)| pixels::rotated_size(w, h, o.transform))
+        .unwrap_or((0, 0));
+    let s = o.scale.max(1.);
+    (
+        (physical_size.0 as f32 / s).round().max(1.) as i32,
+        (physical_size.1 as f32 / s).round().max(1.) as i32,
+    )
 }
 
 /// Discovery needs no screen-recording capability. Capture reuses this
@@ -75,42 +230,6 @@ fn discover() -> anyhow::Result<(
     wayland_wait::roundtrip(&conn, &mut queue, &mut app)?; // each output's name/geometry/scale/logical-size in hand
 
     Ok((conn, queue, app))
-}
-
-/// Keep all copy requests concurrent, then close the dedicated connection
-/// before converting pixels. Only our mappings need to survive the capture.
-fn capture_frames() -> anyhow::Result<Vec<wayland::OutputState>> {
-    use wayland::*;
-
-    let (conn, mut queue, mut app) = discover()?;
-    let qh = queue.handle();
-    let manager = app
-        .manager
-        .take()
-        .ok_or(BackendError::Unsupported("zwlr_screencopy_manager_v1"))?;
-    // One capture frame per output
-    for (i, output) in app.outputs.iter_mut().enumerate() {
-        manager.capture_output(0, &output.output, &qh, i);
-        output.frame = Some(FrameState::default());
-    }
-    // Buffer announcements are part of the same deadline. An extra
-    // blocking roundtrip here would bypass the frame timeout entirely.
-    if !wayland_wait::dispatch_until(
-        &conn,
-        &mut queue,
-        &mut app,
-        std::time::Duration::from_secs(10),
-        App::all_frames_done,
-    )? {
-        for output in &mut app.outputs {
-            if let Some(frame) = &mut output.frame
-                && frame.expire()
-            {
-                eprintln!("[shotori] screencopy timed out on {}", output.name);
-            }
-        }
-    }
-    Ok(app.outputs)
 }
 
 /// Probe connected Wayland outputs (`wl_output` + `zxdg_output_v1`) without

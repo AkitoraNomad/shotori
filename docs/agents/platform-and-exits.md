@@ -92,8 +92,15 @@ below are relative to `crates/wayland/src/` unless qualified.
   Resume invalidates old requests. Renew the ext session or ask wlr
   for one immediate copy so a paused repaint cannot exhaust all damage.
 
-- **Wayland protocol state machine (`capture/wayland.rs`)**:
-  - Uses `zwlr_screencopy_manager_v1` + `wl_shm` + `zxdg_output_v1`.
+- **Wayland capture cascade (`capture/driver.rs`, `wayland.rs`, `kwin.rs`, `portal.rs`)**:
+  - Prefers `ext-image-copy-capture-v1` + `ext-image-capture-source-v1` (SHM) when
+    advertised, falling back to `zwlr_screencopy_manager_v1` + `wl_shm` + `zxdg_output_v1`
+    (also retrying `zwlr_screencopy` when an `ext` session exposes no usable SHM format).
+  - When neither Wayland capture protocol is advertised (e.g. KDE Plasma / KWin or GNOME),
+    closes the probe connection and tries `org.kde.KWin.ScreenShot2.CaptureScreen`
+    (raw per-output pipe, authorized via `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`
+    in `assets/shotori.desktop`), falling back to `org.freedesktop.portal.Screenshot`
+    (`interactive: false`) with bounded PNG decoding and independent edge-rounded per-output slicing.
   - **`v3+` `buffer_done` gate**: `zwlr_screencopy_frame_v1` v3 sends
     multiple buffer announcements (shm + dmabuf) terminated by
     `buffer_done`. Never issue `copy` before `buffer_done` on v3+, and
@@ -201,7 +208,8 @@ Only automatic compositor changes belong to `crates/wayland/src/effects.rs`.
 - Select a `ClipboardBackend` independently from screenshot capture.
   Implement only supported operations. Never retain borrowed image data
   beyond the call. Dispatch optional child entry points via `clipboard::run_helper`. Keep Linux child and protocol code in `crates/wayland/src/clipboard.rs`.
-- Wayland requires a live `zwlr_data_control_source_v1` owner to serve
+- Wayland requires a live data-control owner (`ext_data_control_source_v1`
+  preferred, `zwlr_data_control_source_v1` fallback) to serve
   paste requests. `copy_image` (`image/png`) and `copy_text`
   (`text/plain;charset=utf-8`) spawn `shotori --clipboard-daemon <mime> [--file-uri]`
   via `Command::new(current_exe())` (never `fork()` inside a
@@ -229,7 +237,7 @@ Only automatic compositor changes belong to `crates/wayland/src/effects.rs`.
   media types case-insensitively but echo the exact advertised string to
   `receive`.
 - Error reporting distinguishes missing `WAYLAND_DISPLAY` from a
-  compositor lacking `zwlr_data_control_manager_v1`.
+  compositor lacking `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`.
 
 ### Save Flow (`crates/save_dialog/src/lib.rs` & `crates/model/src/export.rs`)
 

@@ -256,7 +256,9 @@ Paths are relative to the repository root at the same revision as the book.
 | `crates/wayland/src/a11y.rs` | [Finding regions under the pointer](regions.md) |
 | `crates/wayland/src/a11y/discovery.rs` | [Finding regions under the pointer](regions.md) |
 | `crates/wayland/src/capture/driver.rs` | [Freezing the desktop](capture.md) |
+| `crates/wayland/src/capture/kwin.rs` | [Freezing the desktop](capture.md) |
 | `crates/wayland/src/capture/mod.rs` | [Freezing the desktop](capture.md) |
+| `crates/wayland/src/capture/portal.rs` | [Freezing the desktop](capture.md) |
 | `crates/wayland/src/capture/shm.rs` | [Freezing the desktop](capture.md) |
 | `crates/wayland/src/capture/wayland.rs` | [Freezing the desktop](capture.md) |
 | `crates/wayland/src/clipboard.rs` | [Clipboard, files and helpers](exits.md) |

@@ -13,6 +13,7 @@ Categories=Graphics;
 Keywords=screenshot;capture;OCR;annotation;
 StartupNotify=false
 StartupWMClass=shotori
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 Actions=Screenshot;
 
 [Desktop Action Screenshot]

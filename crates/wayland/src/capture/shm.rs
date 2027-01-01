@@ -78,7 +78,7 @@ impl ShmLayout {
 /// Bytes per pixel for every `wl_shm::Format` that [`convert_to_rgba`]
 /// supports. Shared with the Wayland buffer-negotiation handlers so the
 /// format allow-list and minimum-stride checks never drift apart.
-fn shm_bytes_per_pixel(format: wl_shm::Format) -> Option<usize> {
+pub(crate) fn shm_bytes_per_pixel(format: wl_shm::Format) -> Option<usize> {
     match format {
         wl_shm::Format::Xrgb8888
         | wl_shm::Format::Argb8888

@@ -82,20 +82,23 @@ regression test verifies that custom scroll commands survive this migration.
 Capturing does its own discovery, so a previous
 list cannot silently decide which frames belong to this session.
 
-1. `capture_frames` calls `discover` to open a private connection. One round trip discovers
+1. `capture_all_outputs` calls `discover` to open a private connection. One round trip discovers
    globals. The second collects names, modes and, when available, xdg
    logical origins and sizes. Without logical size, divide displayed pixel
    dimensions by the integer scale. A 1920-pixel frame at 1.5× is 1280
    logical pixels wide. An integer hint of 2 predicts only 960, so prefer
    the actual logical geometry and refine it from the window.
-2. Queue every output before waiting. In `crates/wayland/src/capture/wayland.rs`, v3 can
-   advertise multiple buffers. Wait for `buffer_done`, then copy once.
-   Full, regional and probe captures use `ShmLayout`. Skip unsupported
-   formats, short rows and pools exceeding the signed protocol size. A later
-   offer can still succeed. A failed allocation ends that frame. With v1
-   and v2, issue the copy as soon as the only buffer is announced. The shared
-   `PreparedBuffer` retains the mapping with its layout and proxy. Regional
-   captures reuse it only for an identical format, width, height and stride.
+2. Queue every output before waiting. In `crates/wayland/src/capture/wayland.rs`,
+   prefer `ext-image-copy-capture-v1` (SHM) when both source and capture managers
+   are advertised, and fall back to `zwlr-screencopy-manager-v1` (including when
+   an `ext` session offers no usable SHM format). On `zwlr-screencopy` v3,
+   wait for `buffer_done`, then copy once. Full, regional and probe captures
+   use `ShmLayout`. Skip unsupported formats, short rows and pools exceeding
+   the signed protocol size. A later offer can still succeed. A failed
+   allocation ends that frame. With v1 and v2, issue the copy as soon as the
+   only buffer is announced. The shared `PreparedBuffer` retains the mapping
+   with its layout and proxy. Regional captures reuse it only for an identical
+   format, width, height and stride.
    Dispatch must flush again because a received event can enqueue the
    request that completes the frame. The ten-second deadline expires
    unfinished frames individually. The shared capture, scrolling and
@@ -108,6 +111,22 @@ list cannot silently decide which frames belong to this session.
 3. Drop the connection before conversion. Consume the mappings one at a
    time. A failed conversion skips that display. No usable frame fails the
    operation. Keep a diagnostic for partial failure.
+4. When a compositor exposes neither `ext-image-copy-capture-v1` nor
+   `zwlr-screencopy-manager-v1` (such as KDE Plasma / KWin or GNOME), close the
+   Wayland probe connection and capture over session D-Bus while keeping the
+   already-discovered output layout:
+   - Try `org.kde.KWin.ScreenShot2.CaptureScreen` in `crates/wayland/src/capture/kwin.rs`
+     per named output with `"native-resolution": true` and `"include-cursor": false`,
+     draining the raw pixel pipe on a helper thread to avoid pipe-buffer deadlock
+     and normalizing `QImage::Format` through `capture::shm`. Installed builds
+     authorize direct access via `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`
+     in `assets/shotori.desktop`.
+   - When `ScreenShot2` is unavailable or returns `NoAuthorized`, fall back to
+     `org.freedesktop.portal.Screenshot` (`interactive: false`) in
+     `crates/wayland/src/capture/portal.rs`, decode the PNG within Shotori's
+     128 MiB / 256 MiB budgets, and slice the workspace image per output by
+     rounding each logical edge independently. Explicit portal cancellation
+     surfaces as `BackendError::PermissionDenied`.
 
 ### Restoring temporary effects during long screenshots
 

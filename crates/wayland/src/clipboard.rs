@@ -29,6 +29,12 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, event_created_child,
     protocol::{wl_registry, wl_seat},
 };
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::{self, ExtDataControlManagerV1},
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
     zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
@@ -42,7 +48,59 @@ pub const DAEMON_ARG: &str = "--clipboard-daemon";
 const FILE_URI_ARG: &str = "--file-uri";
 /// Image MIME (accepted by GTK/Qt/browsers alike)
 const IMAGE_MIME: &str = "image/png";
-const DATA_CONTROL: &str = "zwlr_data_control_manager_v1";
+const EXT_DATA_CONTROL: &str = "ext_data_control_manager_v1";
+const WLR_DATA_CONTROL: &str = "zwlr_data_control_manager_v1";
+const DATA_CONTROL: &str = "ext_data_control_manager_v1 or zwlr_data_control_manager_v1";
+
+#[derive(Clone, PartialEq, Eq)]
+enum DataControlOffer {
+    Ext(ExtDataControlOfferV1),
+    Wlr(ZwlrDataControlOfferV1),
+}
+
+impl DataControlOffer {
+    fn receive(&self, mime_type: String, fd: std::os::fd::BorrowedFd<'_>) {
+        match self {
+            Self::Ext(o) => o.receive(mime_type, fd),
+            Self::Wlr(o) => o.receive(mime_type, fd),
+        }
+    }
+
+    fn destroy(&self) {
+        match self {
+            Self::Ext(o) => o.destroy(),
+            Self::Wlr(o) => o.destroy(),
+        }
+    }
+}
+
+enum DataControlDevice {
+    Ext(ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlDeviceV1),
+}
+
+impl DataControlDevice {
+    fn destroy(self) {
+        match self {
+            Self::Ext(d) => d.destroy(),
+            Self::Wlr(d) => d.destroy(),
+        }
+    }
+}
+
+enum DataControlSource {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
+impl DataControlSource {
+    fn destroy(self) {
+        match self {
+            Self::Ext(s) => s.destroy(),
+            Self::Wlr(s) => s.destroy(),
+        }
+    }
+}
 const READY: u8 = 1;
 const UNSUPPORTED: u8 = 2;
 /// Text MIME (with charset suffix; GTK/Qt paste it correctly)
@@ -144,16 +202,16 @@ fn read_clipboard(
         .seat
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no wl_seat available"))?;
-    let manager = reader
-        .manager
-        .take()
-        .ok_or(BackendError::Unsupported(DATA_CONTROL))
-        .context("cannot read clipboard")?;
-
-    let device = manager.get_data_device(&seat, &qh, ());
+    let device = if let Some(ext) = reader.ext_manager.take() {
+        DataControlDevice::Ext(ext.get_data_device(&seat, &qh, ()))
+    } else if let Some(wlr) = reader.wlr_manager.take() {
+        DataControlDevice::Wlr(wlr.get_data_device(&seat, &qh, ()))
+    } else {
+        return Err(BackendError::Unsupported(DATA_CONTROL)).context("cannot read clipboard");
+    };
     crate::wayland_wait::roundtrip(&conn, &mut queue, &mut reader)?;
 
-    let cleanup = |reader: &mut ClipReader, device: ZwlrDataControlDeviceV1| {
+    let cleanup = |reader: &mut ClipReader, device: DataControlDevice| {
         for (offer, _) in reader.offers.drain(..) {
             offer.destroy();
         }
@@ -238,9 +296,10 @@ fn read_offer(pipe: &mut std::io::PipeReader, timeout: Duration) -> std::io::Res
 #[derive(Default)]
 struct ClipReader {
     seat: Option<wl_seat::WlSeat>,
-    manager: Option<ZwlrDataControlManagerV1>,
-    offers: Vec<(ZwlrDataControlOfferV1, Vec<String>)>,
-    selection: Option<ZwlrDataControlOfferV1>,
+    ext_manager: Option<ExtDataControlManagerV1>,
+    wlr_manager: Option<ZwlrDataControlManagerV1>,
+    offers: Vec<(DataControlOffer, Vec<String>)>,
+    selection: Option<DataControlOffer>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ClipReader {
@@ -262,8 +321,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClipReader {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 }
-                DATA_CONTROL => {
-                    state.manager = Some(registry.bind(name, version.min(2), qh, ()));
+                EXT_DATA_CONTROL => {
+                    state.ext_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                WLR_DATA_CONTROL => {
+                    state.wlr_manager = Some(registry.bind(name, version.min(2), qh, ()));
                 }
                 _ => {}
             }
@@ -280,6 +342,63 @@ impl Dispatch<wl_seat::WlSeat, ()> for ClipReader {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for ClipReader {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlManagerV1,
+        _: ext_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for ClipReader {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.offers.push((DataControlOffer::Ext(id), Vec::new()));
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.selection = id.map(DataControlOffer::Ext);
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClipReader, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for ClipReader {
+    fn event(
+        state: &mut Self,
+        offer: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
+            && let Some((_, mimes)) = state
+                .offers
+                .iter_mut()
+                .find(|(o, _)| matches!(o, DataControlOffer::Ext(existing) if existing == offer))
+        {
+            mimes.push(mime_type);
+        }
     }
 }
 
@@ -306,10 +425,10 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipReader {
     ) {
         match event {
             zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.offers.push((id, Vec::new()));
+                state.offers.push((DataControlOffer::Wlr(id), Vec::new()));
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                state.selection = id;
+                state.selection = id.map(DataControlOffer::Wlr);
             }
             _ => {}
         }
@@ -330,7 +449,10 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for ClipReader {
         _: &QueueHandle<Self>,
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
-            && let Some((_, mimes)) = state.offers.iter_mut().find(|(o, _)| o == offer)
+            && let Some((_, mimes)) = state
+                .offers
+                .iter_mut()
+                .find(|(o, _)| matches!(o, DataControlOffer::Wlr(existing) if existing == offer))
         {
             mimes.push(mime_type);
         }
@@ -551,7 +673,8 @@ pub fn daemon_main() -> anyhow::Result<()> {
         uri_list_payload,
         gnome_copied_files_payload,
         seat: None,
-        manager: None,
+        ext_manager: None,
+        wlr_manager: None,
         device: None,
         source: None,
         writers: Vec::new(),
@@ -563,21 +686,32 @@ pub fn daemon_main() -> anyhow::Result<()> {
         .seat
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no wl_seat"))?;
-    let Some(manager) = app.manager.take() else {
+    // Prefer standardized ext-data-control-v1 (KDE Plasma 6 / modern Wayland),
+    // falling back to zwlr-data-control-v1 on wlroots-based compositors.
+    if let Some(manager) = app.ext_manager.take() {
+        let device = manager.get_data_device(&seat, &qh, ());
+        let source = manager.create_data_source(&qh, ());
+        for m in &mimes {
+            source.offer(m.clone());
+        }
+        device.set_selection(Some(&source));
+        app.device = Some(DataControlDevice::Ext(device));
+        app.source = Some(DataControlSource::Ext(source));
+    } else if let Some(manager) = app.wlr_manager.take() {
+        let device = manager.get_data_device(&seat, &qh, ());
+        let source = manager.create_data_source(&qh, ());
+        for m in &mimes {
+            source.offer(m.clone());
+        }
+        device.set_selection(Some(&source));
+        app.device = Some(DataControlDevice::Wlr(device));
+        app.source = Some(DataControlSource::Wlr(source));
+    } else {
         // Only the child sees the registry. Preserve the distinction between
         // a missing protocol and a crashed owner without a separate probe.
         send_status(UNSUPPORTED)?;
         return Err(BackendError::Unsupported(DATA_CONTROL).into());
-    };
-
-    let device = manager.get_data_device(&seat, &qh, ());
-    let source = manager.create_data_source(&qh, ());
-    for m in &mimes {
-        source.offer(m.clone());
     }
-    device.set_selection(Some(&source));
-    app.device = Some(device);
-    app.source = Some(source);
     crate::wayland_wait::roundtrip(&conn, &mut queue, &mut app)?;
     anyhow::ensure!(!app.cancelled, "clipboard offer was immediately cancelled");
     send_status(READY)?;
@@ -693,11 +827,49 @@ struct Daemon {
     /// `text/uri-list` file copies.
     gnome_copied_files_payload: Option<Arc<[u8]>>,
     seat: Option<wl_seat::WlSeat>,
-    manager: Option<ZwlrDataControlManagerV1>,
-    device: Option<ZwlrDataControlDeviceV1>,
-    source: Option<ZwlrDataControlSourceV1>,
+    ext_manager: Option<ExtDataControlManagerV1>,
+    wlr_manager: Option<ZwlrDataControlManagerV1>,
+    device: Option<DataControlDevice>,
+    source: Option<DataControlSource>,
     writers: Vec<JoinHandle<()>>,
     cancelled: bool,
+}
+
+impl Daemon {
+    /// Stream requested clipboard bytes into `fd` on a dedicated worker thread
+    /// so slow/INCR receivers never block the Wayland event loop and
+    /// `O_NONBLOCK` pipes write to EOF.
+    fn handle_send(&mut self, mime_type: &str, fd: OwnedFd) {
+        self.writers.retain(|h| !h.is_finished());
+        let payload = match mime_type {
+            URI_LIST_MIME => self.uri_list_payload.as_ref().map(Arc::clone).or_else(|| {
+                self.mimes
+                    .iter()
+                    .any(|offered| offered == URI_LIST_MIME)
+                    .then(|| Arc::clone(&self.payload))
+            }),
+            GNOME_COPIED_FILES_MIME => self.gnome_copied_files_payload.as_ref().map(Arc::clone),
+            m if self.mimes.iter().any(|offered| offered == m) => Some(Arc::clone(&self.payload)),
+            _ => None,
+        };
+        if let Some(payload) = payload {
+            match std::thread::Builder::new()
+                .name("clipboard-send".into())
+                .spawn(move || {
+                    if let Err(err) = write_all_nonblock(fd, &payload, WRITE_STALL_TIMEOUT)
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        eprintln!("[shotori] clipboard send aborted: {err}");
+                    }
+                }) {
+                Ok(handle) => self.writers.push(handle),
+                Err(err) => {
+                    eprintln!("[shotori] clipboard send thread spawn failed: {err}");
+                }
+            }
+        }
+        // MIME mismatch (or spawn error): `fd` drops and closes itself.
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Daemon {
@@ -719,7 +891,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Daemon {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.min(7), qh, ()))
                 }
-                DATA_CONTROL => state.manager = Some(registry.bind(name, version.min(2), qh, ())),
+                EXT_DATA_CONTROL => {
+                    state.ext_manager = Some(registry.bind(name, version.min(1), qh, ()))
+                }
+                WLR_DATA_CONTROL => {
+                    state.wlr_manager = Some(registry.bind(name, version.min(2), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -738,6 +915,72 @@ impl Dispatch<wl_seat::WlSeat, ()> for Daemon {
     }
 }
 
+impl Dispatch<ExtDataControlManagerV1, ()> for Daemon {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlManagerV1,
+        _: ext_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for Daemon {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => id.destroy(),
+            ext_data_control_device_v1::Event::Finished => state.cancelled = true,
+            _ => {}
+        }
+    }
+
+    event_created_child!(Daemon, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for Daemon {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlOfferV1,
+        _: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for Daemon {
+    fn event(
+        state: &mut Self,
+        _source: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                state.handle_send(&mime_type, fd);
+            }
+            ext_data_control_source_v1::Event::Cancelled => {
+                state.cancelled = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<ZwlrDataControlManagerV1, ()> for Daemon {
     fn event(
         _: &mut Self,
@@ -752,7 +995,7 @@ impl Dispatch<ZwlrDataControlManagerV1, ()> for Daemon {
 
 impl Dispatch<ZwlrDataControlDeviceV1, ()> for Daemon {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _: &ZwlrDataControlDeviceV1,
         event: zwlr_data_control_device_v1::Event,
         _: &(),
@@ -763,8 +1006,10 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for Daemon {
         // someone else's clipboard" — irrelevant. Note: after our
         // set_selection the compositor mirrors the new selection back to us;
         // that DataOffer event arrives too — destroy it politely as well.
-        if let zwlr_data_control_device_v1::Event::DataOffer { id } = event {
-            id.destroy();
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => id.destroy(),
+            zwlr_data_control_device_v1::Event::Finished => state.cancelled = true,
+            _ => {}
         }
     }
 
@@ -800,46 +1045,8 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for Daemon {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            // Someone pastes: stream the data into the fd they provided on
-            // a dedicated thread so slow/INCR receivers never block the
-            // Wayland event loop and `O_NONBLOCK` pipes write to EOF.
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.writers.retain(|h| !h.is_finished());
-                let payload = match mime_type.as_str() {
-                    URI_LIST_MIME => {
-                        state.uri_list_payload.as_ref().map(Arc::clone).or_else(|| {
-                            state
-                                .mimes
-                                .iter()
-                                .any(|offered| offered == URI_LIST_MIME)
-                                .then(|| Arc::clone(&state.payload))
-                        })
-                    }
-                    GNOME_COPIED_FILES_MIME => {
-                        state.gnome_copied_files_payload.as_ref().map(Arc::clone)
-                    }
-                    m if state.mimes.iter().any(|offered| offered == m) => {
-                        Some(Arc::clone(&state.payload))
-                    }
-                    _ => None,
-                };
-                if let Some(payload) = payload {
-                    match std::thread::Builder::new()
-                        .name("clipboard-send".into())
-                        .spawn(move || {
-                            if let Err(err) = write_all_nonblock(fd, &payload, WRITE_STALL_TIMEOUT)
-                                && err.kind() != std::io::ErrorKind::BrokenPipe
-                            {
-                                eprintln!("[shotori] clipboard send aborted: {err}");
-                            }
-                        }) {
-                        Ok(handle) => state.writers.push(handle),
-                        Err(err) => {
-                            eprintln!("[shotori] clipboard send thread spawn failed: {err}");
-                        }
-                    }
-                }
-                // MIME mismatch (or spawn error): `fd` drops and closes itself.
+                state.handle_send(&mime_type, fd);
             }
             // The clipboard was taken over by someone else: retire
             zwlr_data_control_source_v1::Event::Cancelled => {
